@@ -146,36 +146,38 @@ words_to_correct = {
 
 # for: / l2
 words_to_correct = {
-    "nutte": 0.20,
+    "nutte": 0.13,
     "cyber": 0.13,
     "kackbratze": 0.20,
-    "hackfresse": 0.30,
-    "fotze": 0.15,
-    "arschgeige": 0.43,
-    "arschgesicht": 0.42,
+    "hackfresse": 0.27,
+    "fotze": 0.14,
+    "arschgeige": 0.29,
+    "arschgesicht": 0.33,
     "ass": 0.02,
-    "bimbo": 0.26,
-    "bonze": 0.18,
-    "asshole": 0.32,
+    "bimbo": 0.24,
+    "bonze": 0.10,
+    "asshole": 0.26,
     "crypto": 0.20,
-    "bitcoin": 0.36,
+    "bitcoin": 0.20,
+    "kacke": 0.23,
 }
 
 # for g2p embedding sim
-_words_to_correct = {
-    "nutte": 0.24,
+words_to_correct = {
+    "nutte": 0.13,
     "cyber": 0.28,
     "kackbratze": 0.20,
-    "hackfresse": 0.30,
+    "hackfresse": 0.27,
     "fotze": 0.24,
     "arschgeige": 0.23,
-    "arschgesicht": 0.28,
+    "arschgesicht": 0.21,
     "ass": 0.02,
     "bimbo": 0.26,
-    "bonze": 0.20,
-    "asshole": 0.30,
+    "bonze": 0.12,
+    "asshole": 0.26,
     "crypto": 0.20,
-    "bitcoin": 0.33,
+    "bitcoin": 0.26,
+    "kacke": 0.23,
 }
 
 

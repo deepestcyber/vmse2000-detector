@@ -65,14 +65,49 @@ def colored_token(token_str, token_prob):
     return colored(token_str, colors[idx])
 
 
-def compare_phonemes(word1, word2):
-    """Assumes word2 is the reference word."""
+def compare_phonemes_phonesim(word1, word2):
+    """Levenshtein distance between phoneme representations of word1 and 2.
+    Swaps are weighted using a phoneme similarity score. The total score
+    is weighted by the length of the phoneme representation of word2, assuming
+    that it is the reference word.
+
+    We normalize to len(phonemes(word2)) to stabilize when using threshold
+    values (if we normalize to max/min(len(word1), len(word2)) the score
+    is influenced by the longest/shortest word but to get a good threshold
+    we should only normalize wrt. the reference).
+
+    For debugability we return the score along with a trace of steps that
+    were taken along the way (to debug after detection).
+    """
     code1 = g2p(word1)
     code2 = g2p(word2)
 
     return sequence_distance(code1, code2) / len(code2), [
         f"{code1} vs. {code2}"
     ]
+
+
+def compare_phonemes_g2p_cosine(word1, word2):
+    """Cosine distance between g2p_de grapheme embeddings. The smaller
+    the value, the closer the two words are phonetically.
+
+    Comparison methods are used to return a trace for debuability but
+    in this case there is currently no useful intermediate information,
+    which is why the trace is always [].
+    """
+    def get_hidden(word):
+        enc = g2p.encode(word)
+        enc = g2p.gru(enc, len(word) + 1, g2p.enc_w_ih, g2p.enc_w_hh,
+                       g2p.enc_b_ih, g2p.enc_b_hh, h0=np.zeros((1, g2p.enc_w_hh.shape[-1]), np.float32))
+        return enc[:, -1, :]
+
+    h1 = get_hidden(word1) / len(word1)
+    h2 = get_hidden(word2) / len(word2)
+
+    m1 = np.sqrt((h1 ** 2).sum())
+    m2 = np.sqrt((h2 ** 2).sum())
+
+    return 1 - ((h1 * h2).sum() / (m1 * m2)), []
 
 
 class SwearWordDetector:
@@ -166,6 +201,14 @@ class SwearWordDetector:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.sendto(word, self.firmware_address)
 
+    def compare_phonemes(self, word1, word2):
+        """Assumes word2 is the reference word.
+
+        Returns a score and a trace of steps taken to get to that score for
+        debugability after detection.
+        """
+        return compare_phonemes_phonesim(word1, word2)
+
     def process_merged_tokens(self, detected_words: list[tuple[str, float]]):
         for token, p in detected_words:
             print(f"'{colored_token(token, p)}'", end='')
@@ -252,7 +295,7 @@ class SwearWordDetector:
                     if token.strip().lower() == swear_word:
                         continue
 
-                    score, trace = compare_phonemes(token, swear_word)
+                    score, trace = self.compare_phonemes(token, swear_word)
                     if score < threshold:
                         print(f"{token} (p={proba}) => {swear_word} because of phonemes! ({score})")
                         print(trace)
