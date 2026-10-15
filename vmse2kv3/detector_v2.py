@@ -2,77 +2,16 @@
 # -*- coding: utf-8 -*-
 
 import argparse
-import importlib.metadata
+import logging
 import queue
-import time
-from typing import Callable
-from functools import partial
-import re
-import string
 import socket
 import threading
+import time
 
 import numpy as np
 import sounddevice as sd
-import pywhispercpp.constants as constants
-import _pywhispercpp as pw
-import logging
-from pywhispercpp.model import Model
-from termcolor import colored
 
-from g2p_de import G2p
-from phonsim import sequence_distance
-
-
-# Graphene to phoneme converter.
-g2p = G2p()
-
-# list of words that are often times confused with very similarly sounding
-# words and should be considered for phoneme correction. we use this list
-# as a pre-filter to keep the false-positives from phoneme correction at bay.
-#
-# Each word is assigned a custom threshold at which a correction is applied.
-WORDS_TO_CORRECT = {
-    "nutte": 0.20,
-    "cyber": 0.13,
-    "kackbratze": 0.20,
-    "hackfresse": 0.30,
-    "fotze": 0.15,
-    "arschgeige": 0.43,
-    "arschgesicht": 0.42,
-    "ass": 0.02,
-    "bimbo": 0.26,
-    "bonze": 0.18,
-    "asshole": 0.32,
-    "crypto": 0.20,
-    "bitcoin": 0.36,
-}
-
-
-def token_to_str(ctx, tid: int) -> str:
-    # this exists since the given ctx.token_to_str cannot deal with
-    # all unicode characters apparently :)
-    return str(pw.whisper_token_to_bytes(ctx, tid), 'utf8', 'ignore')
-
-
-def colored_token(token_str, token_prob):
-    colors = ['red', 'light_red', 'yellow', 'light_yellow', 'green']
-    idx = int(token_prob / (1/len(colors)))
-
-    if idx >= len(colors):
-        idx = len(colors) - 1
-
-    return colored(token_str, colors[idx])
-
-
-def compare_phonemes(word1, word2):
-    """Assumes word2 is the reference word."""
-    code1 = g2p(word1)
-    code2 = g2p(word2)
-
-    return sequence_distance(code1, code2) / len(code2), [
-        f"{code1} vs. {code2}"
-    ]
+from core import SAMPLE_RATE, Detector
 
 
 class SwearWordDetector:
@@ -100,38 +39,23 @@ class SwearWordDetector:
         """
 
         self.input_device = input_device
-        self.sample_rate = constants.WHISPER_SAMPLE_RATE  # same as whisper.cpp
+        self.sample_rate = SAMPLE_RATE  # same as whisper.cpp
         self.channels = 1  # same as whisper.cpp
         self.block_duration = block_duration
         self.block_size = int(self.sample_rate * self.block_duration / 1000)
         self.q = queue.Queue()
         self.transcribe_queue = queue.Queue()
 
-        if not swear_words:
-            raise ValueError("Need swear words for detection.")
-
-        self.swear_words = swear_words
         self.queue_threshold = queue_threshold
         self.firmware_address = firmware_address
-        self.phoneme_invocation_threshold = phoneme_invocation_threshold
-        self.phoneme_correction_threshold = phoneme_correction_threshold
 
-        self.pwccp_model = Model(
+        self.detector = Detector(
             model,
-            print_realtime=False,
-            print_progress=False,
-            print_timestamps=False,
-            single_segment=True,
-            no_context=True,
+            swear_words=swear_words,
+            phoneme_invocation_threshold=phoneme_invocation_threshold,
+            phoneme_correction_threshold=phoneme_correction_threshold,
             temperature=temperature,
             **model_params,
-        )
-
-        # Since we want token probabilities (non-averaged) it is more efficient
-        # to implement the new segment handler ourselves.
-        pw.assign_new_segment_callback(
-            self.pwccp_model._params,
-            partial(self.on_new_segment, instance=self),
         )
 
     def _audio_callback(self, indata, frames, time, status):
@@ -150,121 +74,21 @@ class SwearWordDetector:
             self.transcribe_queue.put(audio_data.copy())
 
     def _transcribe_speech(self, audio_data):
-        # Appending zeros to the audio data as a workaround for short audio packets
-        #audio_data = np.concatenate([audio_data, np.zeros((int(self.sample_rate) + 10))])
-
-        # running the inference, will call the new segment callback
-        # (self.on_new_segment) when new segments are detected.
         a = time.time()
-        self.pwccp_model.transcribe(audio_data)
+        detections, _transcript = self.detector.detect(audio_data)
         b = time.time()
-        print("transcribe time:",b-a, "record time:", len(audio_data) / 16000)
+        print("transcribe time:", b-a, "record time:", len(audio_data) / 16000)
+
+        for detection in detections:
+            print("!" * 30, f"swear word '{detection.word}' detected (p={detection.p})")
+            if self.firmware_address:
+                self.send_word(detection.word)
 
     def send_word(self, word):
         word = bytes(word, 'utf-8')
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.sendto(word, self.firmware_address)
-
-    def process_merged_tokens(self, detected_words: list[tuple[str, float]]):
-        for token, p in detected_words:
-            print(f"'{colored_token(token, p)}'", end='')
-        print()
-
-        for token, p in detected_words:
-            word = token.lower().strip(string.punctuation + string.whitespace)
-            if word in self.swear_words:
-                print("!" * 30, f"swear word '{word}' detected (p={p})")
-                if self.firmware_address:
-                    self.send_word(word)
-
-    def new_segment_callback(self, ctx, n_new):
-        n_segments = pw.whisper_full_n_segments(ctx)
-        start = n_segments - n_new
-
-        if not n_segments:
-            return
-
-        # collected tokens over all segments
-        merged_tokens = []
-
-        # decoder segments contain a bunch of tokens
-        for segment in range(start, n_segments):
-            num_tokens = pw.whisper_full_n_tokens(ctx, segment)
-
-            def merge_tokens(merge_token):
-                token = ''.join(merge_token[0])
-                p = np.mean(merge_token[1])
-                return token, p
-
-            merge_token = None
-
-            for token_idx in range(num_tokens):
-                token_data = pw.whisper_full_get_token_data(ctx, segment, token_idx)
-                token = token_to_str(ctx, token_data.id)
-
-                print("debug:", colored_token("'"+token+"'", token_data.p))
-
-                # we attempt to merge tokens that are likely to be part of a
-                # larger word. the vocabulary seems to be ordered in such a way
-                # that tokens may start with a whitespace but don't end with one.
-                # this way we can just see if the next token starts with a
-                # punctuation token in which case we stop merging.
-
-                if merge_token is None:
-                    merge_token = ([token], [token_data.p])
-                    continue
-
-                # this token is mergeable, collect it for merging
-                if not token or token[0] not in string.whitespace + string.punctuation:
-                    merge_token[0].append(token)
-                    merge_token[1].append(token_data.p)
-                    continue
-
-                # this token is not mergeable so
-                # - merging of the previous token is done
-                # - merging of possible future tokens begins now
-                merged_tokens.append(merge_tokens(merge_token))
-                merge_token = ([token], [token_data.p])
-
-
-            # collect leftover merge tokens so they get processed as well.
-            if merge_token:
-                merged_tokens.append(merge_tokens(merge_token))
-
-            # check individual tokens for phonetic similarity with swear
-            # words if their probability is low.
-            for token, proba in merged_tokens:
-                if proba >= self.phoneme_invocation_threshold:
-                    continue
-
-                if proba <= 0.15:
-                    continue
-
-                token = token.lower().strip()
-                if not token.isalpha():
-                    continue
-
-                found_match = False
-
-                for swear_word, threshold in WORDS_TO_CORRECT.items():
-                    # exclude the case of self-similarity to not double report
-                    if token.strip().lower() == swear_word:
-                        continue
-
-                    score, trace = compare_phonemes(token, swear_word)
-                    if score < threshold:
-                        print(f"{token} (p={proba}) => {swear_word} because of phonemes! ({score})")
-                        print(trace)
-                        merged_tokens.append((swear_word, 1 - score))
-                        found_match = True
-                        break
-
-                if found_match:
-                    break
-
-            # final processing of tokens
-            self.process_merged_tokens(merged_tokens)
 
     def transcription_process(self, *args, **kwargs):
         while True:
@@ -274,29 +98,14 @@ class SwearWordDetector:
             self._transcribe_speech(np.array(audio_data))
             print('end of transcribing')
 
-    @staticmethod
-    def on_new_segment(ctx, n_new, user_data, instance) -> None:
-        instance.new_segment_callback(ctx, n_new)
-
     def start(self) -> None:
-        if False:
-            data = Model._load_audio('/home/pi/code/whisper.cpp/samples/jfk.wav')
-
-            for i in range(0, len(data), self.block_size):
-                frame = data[i:i+self.block_size]
-
-                self._audio_callback(frame, self.block_size, 0, 0)
-
-
-            return
-
         t = threading.Thread(target=self.transcription_process)
         t.start()
 
         with sd.InputStream(
                 device=self.input_device,  # the default input device
                 channels=self.channels,
-                samplerate=constants.WHISPER_SAMPLE_RATE,
+                samplerate=SAMPLE_RATE,
                 blocksize=self.block_size,
                 callback=self._audio_callback):
 
@@ -360,6 +169,8 @@ def _main():
     )
 
     args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     if args.list_devices:
         for dev in sd.query_devices():

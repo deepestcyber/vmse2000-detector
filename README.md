@@ -19,7 +19,11 @@
 ## Contents
 
 - detector v1 script (based on python whisper.cpp from 2023 using bazel & hacks)
-- detector v2 script based on maintained pywhispercpp
+- detector v2 script based on maintained pywhispercpp (microphone front end)
+- `vmse2kv3/core.py`: the detection logic (transcribe, merge tokens, phoneme
+  correction, word list), independent of the audio source
+- `vmse2kv3/port_worker.py`: front end for VMSEaaS (telephone audio over
+  stdin/stdout as an Erlang port), see below
 - direct dependencies (pinned; whispercpp python bindings)
 
 ## Installation
@@ -240,3 +244,19 @@ index 68c0ea5..2329397 100644
 
 ```
 
+## VMSEaaS worker
+
+`vmse2kv3/port_worker.py` lets [VMSEaaS](https://github.com/deepestcyber/vmseaas)
+check telephone calls. It loads the model once and answers length-prefixed
+requests on stdin (4-byte big-endian length, 4-byte request id, A-law 8 kHz
+audio) with length-prefixed JSON on stdout (detections, transcript, time).
+Logs go to stderr.
+
+    .venv/bin/python vmse2kv3/port_worker.py \
+        -m pywhispercpp/whisper.cpp/models/ggml-base.bin \
+        vmse2kv3/assets/swear_words.txt
+
+It needs neither OpenVINO nor `sounddevice`; on an x86 laptop a 2.4 s chunk
+takes about 0.7–1 s. Tests (no model needed):
+
+    .venv/bin/python -m unittest discover tests
