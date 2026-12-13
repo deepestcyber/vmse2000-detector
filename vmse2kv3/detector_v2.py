@@ -33,19 +33,20 @@ g2p = G2p()
 #
 # Each word is assigned a custom threshold at which a correction is applied.
 WORDS_TO_CORRECT = {
-    "nutte": 0.20,
+    "nutte": 0.13,
     "cyber": 0.13,
     "kackbratze": 0.20,
-    "hackfresse": 0.30,
-    "fotze": 0.15,
-    "arschgeige": 0.43,
-    "arschgesicht": 0.42,
+    "hackfresse": 0.27,
+    "fotze": 0.14,
+    "arschgeige": 0.29,
+    "arschgesicht": 0.33,
     "ass": 0.02,
-    "bimbo": 0.26,
-    "bonze": 0.18,
-    "asshole": 0.32,
+    "bimbo": 0.24,
+    "bonze": 0.10,
+    "asshole": 0.26,
     "crypto": 0.20,
-    "bitcoin": 0.36,
+    "bitcoin": 0.18,
+    "kacke": 0.23,
 }
 
 

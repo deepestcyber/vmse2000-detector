@@ -158,12 +158,12 @@ words_to_correct = {
     "bonze": 0.10,
     "asshole": 0.26,
     "crypto": 0.20,
-    "bitcoin": 0.20,
-    "kacke": 0.23,
+    "bitcoin": 0.18,
+    "kacke": 0.18,
 }
 
 # for g2p embedding sim
-words_to_correct = {
+_words_to_correct = {
     "nutte": 0.13,
     "cyber": 0.28,
     "kackbratze": 0.20,
@@ -195,7 +195,6 @@ def g2p_embedding_compare(word1, word2):
     m2 = np.sqrt((h2 ** 2).sum())
 
     return 1 - ((h1 * h2).sum() / (m1 * m2))
-
 
 
 def compare(word1, word2, weight):
