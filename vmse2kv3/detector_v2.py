@@ -17,7 +17,7 @@ import sounddevice as sd
 import pywhispercpp.constants as constants
 import _pywhispercpp as pw
 import logging
-from pywhispercpp.model import Model
+from pywhispercpp.model import WhisperModel
 from termcolor import colored
 
 from g2p_de import G2p
@@ -151,7 +151,7 @@ class SwearWordDetector:
         self.phoneme_invocation_threshold = phoneme_invocation_threshold
         self.phoneme_correction_threshold = phoneme_correction_threshold
 
-        self.pwccp_model = Model(
+        self.pwcpp_model = WhisperModel(
             model,
             print_realtime=False,
             print_progress=False,
@@ -165,9 +165,10 @@ class SwearWordDetector:
         # Since we want token probabilities (non-averaged) it is more efficient
         # to implement the new segment handler ourselves.
         pw.assign_new_segment_callback(
-            self.pwccp_model._params,
+            self.pwcpp_model._params,
             partial(self.on_new_segment, instance=self),
         )
+
 
     def _audio_callback(self, indata, frames, time, status):
         # Ideally called from sounddevice InputStream thread
@@ -191,7 +192,7 @@ class SwearWordDetector:
         # running the inference, will call the new segment callback
         # (self.on_new_segment) when new segments are detected.
         a = time.time()
-        self.pwccp_model.transcribe(audio_data)
+        self.pwcpp_model.transcribe(audio_data)
         b = time.time()
         print("transcribe time:",b-a, "record time:", len(audio_data) / 16000)
 
