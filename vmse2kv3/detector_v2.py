@@ -17,12 +17,18 @@ import sounddevice as sd
 import pywhispercpp.constants as constants
 import _pywhispercpp as pw
 import logging
-from pywhispercpp.model import WhisperModel
+from pywhispercpp.model import ParakeetModel
 from termcolor import colored
 
 from g2p_de import G2p
 from phonsim import sequence_distance
 
+
+# characters that are considered whitespace. Note that for parakeet
+# the '▁' character is used in the beginning of tokens instead of whitespace
+# (whisper). All whitespace want to be stripped from tokens before
+# classification as swear word.
+WHITESPACE = '▁' + string.whitespace + string.punctuation
 
 # Graphene to phoneme converter.
 g2p = G2p()
@@ -53,7 +59,8 @@ WORDS_TO_CORRECT = {
 def token_to_str(ctx, tid: int) -> str:
     # this exists since the given ctx.token_to_str cannot deal with
     # all unicode characters apparently :)
-    return str(pw.whisper_token_to_bytes(ctx, tid), 'utf8', 'ignore')
+    #return str(pw.whisper_token_to_bytes(ctx, tid), 'utf8', 'ignore')
+    return str(pw.parakeet_token_to_bytes(ctx, tid), 'utf8', 'ignore')
 
 
 def colored_token(token_str, token_prob):
@@ -152,22 +159,21 @@ class SwearWordDetector:
         self.phoneme_invocation_threshold = phoneme_invocation_threshold
         self.phoneme_correction_threshold = phoneme_correction_threshold
 
-        self.pwcpp_model = WhisperModel(
+        self.pwcpp_model = ParakeetModel(
             model,
-            print_realtime=False,
-            print_progress=False,
-            print_timestamps=False,
-            single_segment=True,
-            no_context=True,
-            temperature=temperature,
+            #no_context=True,  # TODO possibly use?
             **model_params,
         )
 
         # Since we want token probabilities (non-averaged) it is more efficient
         # to implement the new segment handler ourselves.
-        pw.assign_new_segment_callback(
+        #pw.assign_new_segment_callback(
+        #    self.pwcpp_model._params,
+        #    partial(self.on_new_segment, instance=self),
+        #)
+        pw.assign_parakeet_new_segment_callback(
             self.pwcpp_model._params,
-            partial(self.on_new_segment, instance=self),
+            partial(self.on_new_segment, instance=self)
         )
 
 
@@ -217,14 +223,14 @@ class SwearWordDetector:
         print()
 
         for token, p in detected_words:
-            word = token.lower().strip(string.punctuation + string.whitespace)
+            word = token.lower().strip(WHITESPACE)
             if word in self.swear_words:
                 print("!" * 30, f"swear word '{word}' detected (p={p})")
                 if self.firmware_address:
                     self.send_word(word)
 
     def new_segment_callback(self, ctx, n_new):
-        n_segments = pw.whisper_full_n_segments(ctx)
+        n_segments = self.pwcpp_model._seg_n_segments(ctx)
         start = n_segments - n_new
 
         if not n_segments:
@@ -235,7 +241,8 @@ class SwearWordDetector:
 
         # decoder segments contain a bunch of tokens
         for segment in range(start, n_segments):
-            num_tokens = pw.whisper_full_n_tokens(ctx, segment)
+            #num_tokens = pw.whisper_full_n_tokens(ctx, segment)
+            num_tokens = self.pwcpp_model._seg_n_tokens(ctx, segment)
 
             def merge_tokens(merge_token):
                 token = ''.join(merge_token[0])
@@ -245,7 +252,8 @@ class SwearWordDetector:
             merge_token = None
 
             for token_idx in range(num_tokens):
-                token_data = pw.whisper_full_get_token_data(ctx, segment, token_idx)
+                #token_data = pw.whisper_full_get_token_data(ctx, segment, token_idx)
+                token_data = pw.parakeet_full_get_token_data(ctx, segment, token_idx)
                 token = token_to_str(ctx, token_data.id)
 
                 print("debug:", colored_token("'"+token+"'", token_data.p))
@@ -261,7 +269,7 @@ class SwearWordDetector:
                     continue
 
                 # this token is mergeable, collect it for merging
-                if not token or token[0] not in string.whitespace + string.punctuation:
+                if not token or token[0] not in WHITESPACE:
                     merge_token[0].append(token)
                     merge_token[1].append(token_data.p)
                     continue
@@ -286,7 +294,7 @@ class SwearWordDetector:
                 if proba <= 0.15:
                     continue
 
-                token = token.lower().strip()
+                token = token.lower().strip(WHITESPACE)
                 if not token.isalpha():
                     continue
 
@@ -294,7 +302,7 @@ class SwearWordDetector:
 
                 for swear_word, threshold in WORDS_TO_CORRECT.items():
                     # exclude the case of self-similarity to not double report
-                    if token.strip().lower() == swear_word:
+                    if token == swear_word:
                         continue
 
                     score, trace = self.compare_phonemes(token, swear_word)
@@ -329,7 +337,6 @@ class SwearWordDetector:
 
             for i in range(0, len(data), self.block_size):
                 frame = data[i:i+self.block_size]
-
                 self._audio_callback(frame, self.block_size, 0, 0)
 
 
@@ -341,7 +348,7 @@ class SwearWordDetector:
         with sd.InputStream(
                 device=self.input_device,  # the default input device
                 channels=self.channels,
-                samplerate=constants.WHISPER_SAMPLE_RATE,
+                samplerate=self.pwcpp_model.MODEL_SAMPLE_RATE,
                 blocksize=self.block_size,
                 callback=self._audio_callback):
 
@@ -418,7 +425,7 @@ def _main():
         input_device=args.input_device,
         block_duration=args.block_duration,
         queue_threshold=args.queue_threshold,
-        language="de",
+        #language="de",  # whisper-specific
         swear_words=swear_words,
         firmware_address=(args.host, args.port),
         phoneme_invocation_threshold=args.phoneme_invocation_threshold,
