@@ -39,20 +39,7 @@ g2p = G2p()
 #
 # Each word is assigned a custom threshold at which a correction is applied.
 WORDS_TO_CORRECT = {
-    "nutte": 0.13,
-    "cyber": 0.13,
-    "kackbratze": 0.20,
-    "hackfresse": 0.27,
-    "fotze": 0.14,
-    "arschgeige": 0.29,
-    "arschgesicht": 0.33,
-    "ass": 0.02,
-    "bimbo": 0.24,
-    "bonze": 0.10,
-    "asshole": 0.26,
-    "crypto": 0.20,
-    "bitcoin": 0.18,
-    "kacke": 0.23,
+
 }
 
 
@@ -161,7 +148,11 @@ class SwearWordDetector:
 
         self.pwcpp_model = ParakeetModel(
             model,
-            #no_context=True,  # TODO possibly use?
+            # disabling context was found to be good for whisper and parakeet alike.
+            # with parakeet the model would predict almost nothing well and predicted
+            # '.' on white noise instead of nothing.
+            # (this is the default anyway, just here for documentation)
+            no_context=True,
             **model_params,
         )
 
@@ -191,6 +182,10 @@ class SwearWordDetector:
             while self.q.qsize() > 0:
                 audio_data = np.append(audio_data, self.q.get())
             self.transcribe_queue.put(audio_data.copy())
+            # put some back into the input queue to smooth the edges.
+            # more than one block at 150ms / block was found to be too much
+            # as it risks double detections.
+            self.q.put(audio_data[-self.block_size:].copy())
 
     def _transcribe_speech(self, audio_data):
         # Appending zeros to the audio data as a workaround for short audio packets
@@ -201,7 +196,8 @@ class SwearWordDetector:
         a = time.time()
         self.pwcpp_model.transcribe(audio_data)
         b = time.time()
-        print("transcribe time:",b-a, "record time:", len(audio_data) / 16000)
+        sr = self.pwcpp_model.MODEL_SAMPLE_RATE
+        print("transcribe time:",b-a, "record time:", len(audio_data) / sr)
 
     def send_word(self, word):
         word = bytes(word, 'utf-8')
@@ -372,9 +368,9 @@ def _main():
                              f'available devices {SwearWordDetector.available_devices()}')
     parser.add_argument('-bd', '--block_duration', default=150, type=int,
                         help=f"minimum time audio updates in ms, default to %(default)s")
-    parser.add_argument('-qt', '--queue_threshold', default=16, type=int,
+    parser.add_argument('-qt', '--queue_threshold', default=20, type=int,
                         help="number of items in the audio queue before transcribing. default %(default)s")
-    parser.add_argument('-actx', '--audio_context', default=1500, type=int,
+    parser.add_argument('-actx', '--audio_context', default=None, type=int,
                         help=(
                             "Audio context window size. Lower is faster. Note for OpenVINO: Must be supported "
                             "by the model. Use the custom OpenVINO conversion script in ./scripts/ to build "
@@ -417,6 +413,16 @@ def _main():
         for dev in sd.query_devices():
             print(dev)
         return
+
+    if args.actx is None:
+        # parakeet models have a dynamic context window and support streaming
+        # by default and therefore do not need a minimum audio context window.
+        # whisper OTOH is uses a fixed window and 1500ms is a good trade-off
+        # between runtime and detection performance.
+        if 'parakeet' in args.model.lower():
+            args.actx = 0
+        else:
+            args.actx = 1500
 
     swear_words = [n.strip() for n in args.word_list]
 

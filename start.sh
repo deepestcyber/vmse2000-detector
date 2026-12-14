@@ -32,10 +32,20 @@ python vmse2kv3/detector_v2.py \
         vmse2kv3/assets/swear_words.txt
 fi
 
+if false; then
 python vmse2kv3/detector_v2.py \
         -ind "$dev" \
         -m models/ggml-basectx768.bin \
-	-bd 150 \
-	-qt 16 \
-	-actx 768 \
+        -bd 150 \
+        -qt 16 \
+        -actx 768 \
+        vmse2kv3/assets/swear_words.txt
+fi
+
+python vmse2kv3/detector_v2.py \
+        -ind "$dev" \
+        -m models/parakeet-tdt-0.6b-v3.q8_0.bin \
+        -bd 150 \
+        -qt 20 \
+        -actx 0 \
         vmse2kv3/assets/swear_words.txt
