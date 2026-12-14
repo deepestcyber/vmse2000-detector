@@ -414,15 +414,15 @@ def _main():
             print(dev)
         return
 
-    if args.actx is None:
+    if args.audio_context is None:
         # parakeet models have a dynamic context window and support streaming
         # by default and therefore do not need a minimum audio context window.
         # whisper OTOH is uses a fixed window and 1500ms is a good trade-off
         # between runtime and detection performance.
         if 'parakeet' in args.model.lower():
-            args.actx = 0
+            args.audio_context = 0
         else:
-            args.actx = 1500
+            args.audio_context = 1500
 
     swear_words = [n.strip() for n in args.word_list]
 
