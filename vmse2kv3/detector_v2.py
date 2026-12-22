@@ -118,8 +118,9 @@ class SwearWordDetector:
         block_duration: int = 30,
         swear_words: list[str] | None = None,
         firmware_address: tuple[str, int] | None = None,
-        phoneme_invocation_threshold = 0.5,
-        phoneme_correction_threshold = 1.0,
+        phoneme_invocation_threshold=0.5,
+        phoneme_correction_threshold=1.0,
+        minimum_token_probability=0.4,
         temperature=0.0,
         **model_params,
     ):
@@ -148,6 +149,7 @@ class SwearWordDetector:
         self.firmware_address = firmware_address
         self.phoneme_invocation_threshold = phoneme_invocation_threshold
         self.phoneme_correction_threshold = phoneme_correction_threshold
+        self.minimum_token_probability = minimum_token_probability
 
         self.pwcpp_model = ParakeetModel(
             model,
@@ -225,6 +227,9 @@ class SwearWordDetector:
         for token, p in detected_words:
             word = token.lower().strip(WHITESPACE)
             if word in self.swear_words:
+                if p < self.minimum_token_probability:
+                   log.debug(f"rejected {word} due to low probability ({p}).")
+                   continue
                 log.info("!" * 30 + f" swear word '{word}' detected (p={p})")
                 if self.firmware_address:
                     self.send_word(word)
@@ -401,6 +406,15 @@ def _main():
             'the word\'s tokens as detected by whisper.'
         ),
     )
+    parser.add_argument('--minimum-token-probability', '-mp', type=float, default=0.5,
+        help=(
+            'The minimum token probability for the swear word token to be '
+            'recognized as a swear word. This is usually a trade-off between '
+            'accuracy and coverage: a lower probability threshold increases '
+            'the chance for false-positives but increases the chance to match '
+            'in uncertain / noisy situations.'
+        ),
+    )
     parser.add_argument('--host', type=str, default='0.0.0.0',
         help='address to send detected words to',
     )
@@ -444,6 +458,7 @@ def _main():
         firmware_address=(args.host, args.port),
         phoneme_invocation_threshold=args.phoneme_invocation_threshold,
         phoneme_correction_threshold=args.phoneme_correction_threshold,
+        minimum_token_probability=args.minimum_token_probability,
         audio_ctx=args.audio_context,
         temperature=args.temperature,
         #greedy={'best_of': 5},
