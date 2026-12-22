@@ -328,9 +328,9 @@ class SwearWordDetector:
         while True:
             audio_data = self.transcribe_queue.get()
 
-            print('transcribing')
+            log.info('transcribing')
             self._transcribe_speech(np.array(audio_data))
-            print('end of transcribing')
+            log.info('end of transcribing')
 
     @staticmethod
     def on_new_segment(ctx, n_new, user_data, instance) -> None:
