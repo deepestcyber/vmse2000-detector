@@ -2,21 +2,20 @@
 # -*- coding: utf-8 -*-
 
 import argparse
-import importlib.metadata
+import logging
 import queue
-import time
-from typing import Callable
-from functools import partial
 import re
 import string
 import socket
 import threading
+import time
+from typing import Callable
+from functools import partial
 
 import numpy as np
 import sounddevice as sd
 import pywhispercpp.constants as constants
 import _pywhispercpp as pw
-import logging
 from pywhispercpp.model import ParakeetModel
 from termcolor import colored
 
@@ -41,6 +40,10 @@ g2p = G2p()
 WORDS_TO_CORRECT = {
 
 }
+
+# we use a logger here to make it easier to redirect outputs to other streams
+# which is useful if the detector is used in IPC scenarios using stdin/stdout.
+log = logging.getLogger(__name__)
 
 
 def token_to_str(ctx, tid: int) -> str:
@@ -193,11 +196,11 @@ class SwearWordDetector:
 
         # running the inference, will call the new segment callback
         # (self.on_new_segment) when new segments are detected.
-        a = time.time()
+        a = time.perf_counter()
         self.pwcpp_model.transcribe(audio_data)
-        b = time.time()
+        b = time.perf_counter()
         sr = self.pwcpp_model.MODEL_SAMPLE_RATE
-        print("transcribe time:",b-a, "record time:", len(audio_data) / sr)
+        log.info(f"transcribe time: {b-a} record time: {len(audio_data) / sr}")
 
     def send_word(self, word):
         word = bytes(word, 'utf-8')
@@ -214,14 +217,15 @@ class SwearWordDetector:
         return compare_phonemes_phonesim(word1, word2)
 
     def process_merged_tokens(self, detected_words: list[tuple[str, float]]):
+        log_string = ""
         for token, p in detected_words:
-            print(f"'{colored_token(token, p)}'", end='')
-        print()
+            log_string += f"'{colored_token(token, p)}'"
+        log.info(log_string)
 
         for token, p in detected_words:
             word = token.lower().strip(WHITESPACE)
             if word in self.swear_words:
-                print("!" * 30, f"swear word '{word}' detected (p={p})")
+                log.info("!" * 30 + f" swear word '{word}' detected (p={p})")
                 if self.firmware_address:
                     self.send_word(word)
 
@@ -252,7 +256,7 @@ class SwearWordDetector:
                 token_data = pw.parakeet_full_get_token_data(ctx, segment, token_idx)
                 token = token_to_str(ctx, token_data.id)
 
-                print("debug:", colored_token("'"+token+"'", token_data.p))
+                log.debug("token: " + colored_token("'"+token+"'", token_data.p))
 
                 # we attempt to merge tokens that are likely to be part of a
                 # larger word. the vocabulary seems to be ordered in such a way
@@ -303,8 +307,8 @@ class SwearWordDetector:
 
                     score, trace = self.compare_phonemes(token, swear_word)
                     if score < threshold:
-                        print(f"{token} (p={proba}) => {swear_word} because of phonemes! ({score})")
-                        print(trace)
+                        log.debug(f"{token} (p={proba}) => {swear_word} because of phonemes! ({score})")
+                        log.debug(trace)
                         merged_tokens.append((swear_word, 1 - score))
                         found_match = True
                         break
@@ -376,6 +380,7 @@ def _main():
                             "by the model. Use the custom OpenVINO conversion script in ./scripts/ to build "
                             "a model that supports lower audio contexts."),
     )
+    parser.add_argument("--debug", action="store_true", help="Turn on debug logging.")
     parser.add_argument('--list-devices', action='store_true',
         help="List available capture devices and their indices and exit.",
     )
@@ -409,9 +414,12 @@ def _main():
 
     args = parser.parse_args()
 
+    if args.debug:
+        log.setLevel(logging.DEBUG)
+
     if args.list_devices:
         for dev in sd.query_devices():
-            print(dev)
+            log.info(dev)
         return
 
     if args.audio_context is None:
@@ -445,4 +453,5 @@ def _main():
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO)
     _main()
