@@ -108,6 +108,177 @@ def compare_phonemes_g2p_cosine(word1, word2):
     return 1 - ((h1 * h2).sum() / (m1 * m2)), []
 
 
+def merge_tokens(merge_token):
+    token = ''.join(merge_token[0])
+    p = np.mean(merge_token[1])
+    return token, p
+
+
+def merged_tokens_from_prediction(num_tokens, ctx, state, segment):
+    """gets merged tokens (i.e. tokens that are word parts) with their
+    combined probability.
+    """
+    merged_tokens = []
+    merge_token = None
+
+    for token_idx in range(num_tokens):
+        if not state:
+            #token_data = pw.whisper_full_get_token_data(ctx, segment, token_idx)
+            token_data = pw.parakeet_full_get_token_data(ctx, segment, token_idx)
+        else:
+            token_data = pw.parakeet_full_get_token_data_from_state(state, segment, token_idx)
+
+        token = token_to_str(ctx, token_data.id)
+
+        log.debug("token: " + colored_token("'"+token+"'", token_data.p))
+
+        # we attempt to merge tokens that are likely to be part of a
+        # larger word. the vocabulary seems to be ordered in such a way
+        # that tokens may start with a whitespace but don't end with one.
+        # this way we can just see if the next token starts with a
+        # punctuation token in which case we stop merging.
+
+        if merge_token is None:
+            merge_token = ([token], [token_data.p])
+            continue
+
+        # this token is mergeable, collect it for merging
+        if not token or token[0] not in WHITESPACE:
+            merge_token[0].append(token)
+            merge_token[1].append(token_data.p)
+            continue
+
+        # this token is not mergeable so
+        # - merging of the previous token is done
+        # - merging of possible future tokens begins now
+        merged_tokens.append(merge_tokens(merge_token))
+        merge_token = ([token], [token_data.p])
+
+    # collect leftover merge tokens so they get processed as well.
+    if merge_token:
+        merged_tokens.append(merge_tokens(merge_token))
+
+    return merged_tokens
+
+
+def apply_phonetic_corrections(merged_tokens, phoneme_invocation_threshold, phoneme_correction_threshold):
+    # check individual tokens for phonetic similarity with swear
+    # words if their probability is low.
+    merged_tokens = list(merged_tokens)
+
+    for token, proba in merged_tokens:
+        if proba >= phoneme_invocation_threshold:
+            continue
+
+        if proba <= 0.15:
+            continue
+
+        token = token.lower().strip(WHITESPACE)
+        if not token.isalpha():
+            continue
+
+        found_match = False
+
+        for swear_word, threshold in WORDS_TO_CORRECT.items():
+            # exclude the case of self-similarity to not double report
+            if token == swear_word:
+                continue
+
+            score, trace = compare_phonemes_phonesim(token, swear_word)
+            if score < threshold:
+                log.debug(f"{token} (p={proba}) => {swear_word} because of phonemes! ({score})")
+                log.debug(trace)
+                merged_tokens.append((swear_word, 1 - score))
+                found_match = True
+                break
+
+        if found_match:
+            break
+    return merged_tokens
+
+
+class SwearWordDetectorTranscriber:
+    """Created by SwearWordDetector.get_transcriber().
+
+    This is useful if you want to share one model between several threads
+    while doing inference in parallel. Each transcriber has its own state
+    and accesses the shared model only by reading.
+
+    Only tested with the parakeet API, whisper likely needs some changes.
+    """
+    def __init__(
+        self,
+        detector,
+    ):
+        self._detector = detector
+        self._state = pw.parakeet_init_state(self._detector.pwcpp_model._ctx)
+        self._params = self._detector.pwcpp_model._create_params(0)
+        self.window = []
+
+        sample_rate = detector.pwcpp_model.MODEL_SAMPLE_RATE
+        self.keep_s = 0.2 * sample_rate
+        self.chunk_length = 0.15 * sample_rate
+        self.chunk_limit = (3 * sample_rate)
+        self.window_len = 0
+
+    def transcribe(self, audio_chunk):
+        assert len(audio_chunk) <= self.chunk_length
+
+        self.window.append(audio_chunk)
+        self.window_len += len(audio_chunk)
+
+        if self.window_len < self.chunk_limit:
+            return None
+
+        audio = np.concatenate(self.window)
+
+        state = self._state
+        ctx = self._detector.pwcpp_model._ctx
+        ret = pw.parakeet_full_with_state(
+            ctx, state, self._params, audio, audio.size,
+        )
+
+        if ret != 0:
+            raise RuntimeError(ret)
+
+        num_tokens = pw.parakeet_full_n_tokens_from_state(state, 0)
+        merged_tokens = merged_tokens_from_prediction(
+            num_tokens,
+            ctx,
+            state,
+            0,
+        )
+
+        keep = 5
+        self.window_len -= sum(len(n) for n in self.window[:-keep])
+        self.window = self.window[-keep:]
+
+        return merged_tokens
+
+    def detect(self, audio_chunk):
+        merged_tokens = self.transcribe(audio_chunk)
+
+        if merged_tokens is None:
+            return []
+
+        log_string = ""
+        for token, p in merged_tokens:
+            log_string += f"'{colored_token(token, p)}'"
+        log.info(log_string)
+
+        swear_words = self._detector.swear_words
+        candidates = []
+        for token, p in merged_tokens:
+            word = token.lower().strip(WHITESPACE)
+            if word in swear_words:
+                log.info("!" * 30 + f" swear word '{word}' detected (p={p})")
+                candidates.append((word, p))
+        return candidates
+
+    def __del__(self):
+        pw.parakeet_free_state(self._state)
+
+
 class SwearWordDetector:
 
     def __init__(
@@ -133,14 +304,6 @@ class SwearWordDetector:
         :param model_params: any other parameter to pass to the whsiper.cpp model see ::: pywhispercpp.constants.PARAMS_SCHEMA
         """
 
-        self.input_device = input_device
-        self.sample_rate = constants.WHISPER_SAMPLE_RATE  # same as whisper.cpp
-        self.channels = 1  # same as whisper.cpp
-        self.block_duration = block_duration
-        self.block_size = int(self.sample_rate * self.block_duration / 1000)
-        self.q = queue.Queue()
-        self.transcribe_queue = queue.Queue()
-
         if not swear_words:
             raise ValueError("Need swear words for detection.")
 
@@ -161,6 +324,16 @@ class SwearWordDetector:
             **model_params,
         )
 
+        self.input_device = input_device
+        self.sample_rate = self.pwcpp_model.MODEL_SAMPLE_RATE
+        self.channels = 1
+        self.block_duration = block_duration
+        self.block_size = int(self.sample_rate * self.block_duration / 1000)
+
+        self.q = queue.Queue()
+        self.transcribe_queue = queue.Queue()
+
+
         # Since we want token probabilities (non-averaged) it is more efficient
         # to implement the new segment handler ourselves.
         #pw.assign_new_segment_callback(
@@ -172,6 +345,14 @@ class SwearWordDetector:
             partial(self.on_new_segment, instance=self)
         )
 
+    def get_transcriber(self):
+        """Gets a thread safe transcriber instance that can be used to share
+        a model between several threads.
+
+        Note that this forbids the use of the SwearWordDetector's own
+        processing (e.g. using `.start()`).
+        """
+        return SwearWordDetectorTranscriber(self)
 
     def _audio_callback(self, indata, frames, time, status):
         # Ideally called from sounddevice InputStream thread
@@ -210,14 +391,6 @@ class SwearWordDetector:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.sendto(word, self.firmware_address)
 
-    def compare_phonemes(self, word1, word2):
-        """Assumes word2 is the reference word.
-
-        Returns a score and a trace of steps taken to get to that score for
-        debugability after detection.
-        """
-        return compare_phonemes_phonesim(word1, word2)
-
     def process_merged_tokens(self, detected_words: list[tuple[str, float]]):
         log_string = ""
         for token, p in detected_words:
@@ -248,78 +421,13 @@ class SwearWordDetector:
         for segment in range(start, n_segments):
             #num_tokens = pw.whisper_full_n_tokens(ctx, segment)
             num_tokens = self.pwcpp_model._seg_n_tokens(ctx, segment)
+            merged_tokens = merged_tokens_from_prediction(num_tokens, ctx, None, segment)
 
-            def merge_tokens(merge_token):
-                token = ''.join(merge_token[0])
-                p = np.mean(merge_token[1])
-                return token, p
-
-            merge_token = None
-
-            for token_idx in range(num_tokens):
-                #token_data = pw.whisper_full_get_token_data(ctx, segment, token_idx)
-                token_data = pw.parakeet_full_get_token_data(ctx, segment, token_idx)
-                token = token_to_str(ctx, token_data.id)
-
-                log.debug("token: " + colored_token("'"+token+"'", token_data.p))
-
-                # we attempt to merge tokens that are likely to be part of a
-                # larger word. the vocabulary seems to be ordered in such a way
-                # that tokens may start with a whitespace but don't end with one.
-                # this way we can just see if the next token starts with a
-                # punctuation token in which case we stop merging.
-
-                if merge_token is None:
-                    merge_token = ([token], [token_data.p])
-                    continue
-
-                # this token is mergeable, collect it for merging
-                if not token or token[0] not in WHITESPACE:
-                    merge_token[0].append(token)
-                    merge_token[1].append(token_data.p)
-                    continue
-
-                # this token is not mergeable so
-                # - merging of the previous token is done
-                # - merging of possible future tokens begins now
-                merged_tokens.append(merge_tokens(merge_token))
-                merge_token = ([token], [token_data.p])
-
-
-            # collect leftover merge tokens so they get processed as well.
-            if merge_token:
-                merged_tokens.append(merge_tokens(merge_token))
-
-            # check individual tokens for phonetic similarity with swear
-            # words if their probability is low.
-            for token, proba in merged_tokens:
-                if proba >= self.phoneme_invocation_threshold:
-                    continue
-
-                if proba <= 0.15:
-                    continue
-
-                token = token.lower().strip(WHITESPACE)
-                if not token.isalpha():
-                    continue
-
-                found_match = False
-
-                for swear_word, threshold in WORDS_TO_CORRECT.items():
-                    # exclude the case of self-similarity to not double report
-                    if token == swear_word:
-                        continue
-
-                    score, trace = self.compare_phonemes(token, swear_word)
-                    if score < threshold:
-                        log.debug(f"{token} (p={proba}) => {swear_word} because of phonemes! ({score})")
-                        log.debug(trace)
-                        merged_tokens.append((swear_word, 1 - score))
-                        found_match = True
-                        break
-
-                if found_match:
-                    break
+            merged_tokens = apply_phonetic_corrections(
+                merged_tokens,
+                self.phoneme_invocation_threshold,
+                self.phoneme_correction_threshold,
+            )
 
             # final processing of tokens
             self.process_merged_tokens(merged_tokens)
@@ -464,6 +572,22 @@ def _main():
         #greedy={'best_of': 5},
         #params_sampling_strategy=0, # 0 = greedy, 1 = beam search
     )
+
+    """
+    t = detector.get_transcriber()
+
+    data = detector.pwcpp_model._load_audio('./data/nutteschlampekacksheisse_16k.wav')
+    block_size = 150
+    for i in range(0, len(data), block_size):
+        frame = data[i:i+block_size]
+        #t.transcribe(frame)
+        detected = t.detect(frame)
+        if detected:
+            print(detected)
+
+    return
+    """
+
     detector.start()
 
 
